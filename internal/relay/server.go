@@ -79,6 +79,7 @@ func Run(dir string) error {
 		return err
 	}
 	log.Printf("relay %s: TCP port %d, WireGuard UDP port %d, private address %s", st.Addr, st.Port, st.WGPort, address)
+	host.ServiceReady("oct-relay", "relay")
 	s := &Server{
 		Store:  store,
 		Docker: host.DockerSocket,

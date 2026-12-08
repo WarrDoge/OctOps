@@ -45,5 +45,9 @@ jobs:
         run: |
           go build -o oct ./cmd/oct
           sudo env "PATH=$PATH" test/e2e.sh ./oct
+      - name: The service starts under systemd and reports that it is ready
+        run: |
+          sudo ./oct relay init --addr 127.0.0.1
+          systemctl is-active oct-relay
       - name: Install script, with the latest release
         run: bash install.sh version

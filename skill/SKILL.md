@@ -58,7 +58,7 @@ After you start, change, move or remove a workload, update this file. It is the 
 curl -fsSL https://raw.githubusercontent.com/WarrDoge/OctOps/main/install.sh | bash -s -- join TOKEN
 ```
 
-4. `oct ls` shows the machine once it has joined. The machine needs outbound UDP to the relay and Linux 5.6 or later.
+4. `oct ls` shows the machine once it has joined. A small VM can need ten minutes to install Docker and join, so wait that long before you call it failed. The machine needs outbound UDP to the relay and Linux 5.6 or later.
 
 To replace a dead machine, invite the same name again: the new machine gets the old private address. Its volumes are empty, so restore data before you start a stateful service.
 

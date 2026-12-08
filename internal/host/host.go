@@ -2,7 +2,9 @@
 package host
 
 import (
+	"bytes"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -96,13 +98,18 @@ func Handshakes() (map[string]time.Time, error) {
 	return seen, nil
 }
 
+// Docker restarts containers when it starts. A container that publishes a port
+// on this host's private address starts only if the address exists by then, so
+// the service comes before Docker and reports when the address is up.
 const unit = `[Unit]
 Description=OctOps %s
-After=network-online.target docker.service
+After=network-online.target
 Wants=network-online.target
+Before=docker.service
 
 [Service]
-ExecStart=%s %s
+Type=notify
+ExecStart=%s
 Restart=always
 RestartSec=5
 
@@ -110,15 +117,27 @@ RestartSec=5
 WantedBy=multi-user.target
 `
 
+var unitDir = "/etc/systemd/system" // tests point it at a temporary folder
+
+func unitFile(name string) string { return unitDir + "/" + name + ".service" }
+
+func unitText(subcommand string) (text []byte, execStart string, err error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, "", err
+	}
+	execStart = exe + " " + subcommand
+	return fmt.Appendf(nil, unit, subcommand, execStart), execStart, nil
+}
+
 // InstallService writes a systemd unit that runs this program with the given
 // subcommand, and starts it.
 func InstallService(name, subcommand string) error {
-	exe, err := os.Executable()
+	text, _, err := unitText(subcommand)
 	if err != nil {
 		return err
 	}
-	path := "/etc/systemd/system/" + name + ".service"
-	if err := os.WriteFile(path, fmt.Appendf(nil, unit, subcommand, exe, subcommand), 0o644); err != nil { //nolint:gosec // systemd unit files are world-readable
+	if err := os.WriteFile(unitFile(name), text, 0o644); err != nil { //nolint:gosec // systemd unit files are world-readable
 		return err
 	}
 	for _, args := range [][]string{{"daemon-reload"}, {"enable", name}, {"restart", name}} {
@@ -127,4 +146,30 @@ func InstallService(name, subcommand string) error {
 		}
 	}
 	return nil
+}
+
+// refreshUnit rewrites a unit that an older version of oct installed. It
+// touches only a unit that runs this very program, so a test binary never
+// rewrites the unit of an installed service.
+func refreshUnit(name, subcommand string) bool {
+	text, execStart, err := unitText(subcommand)
+	have, readErr := os.ReadFile(unitFile(name))
+	if err != nil || readErr != nil || bytes.Equal(have, text) || !bytes.Contains(have, []byte("ExecStart="+execStart+"\n")) {
+		return false
+	}
+	return os.WriteFile(unitFile(name), text, 0o644) == nil //nolint:gosec // systemd unit files are world-readable
+}
+
+// ServiceReady tells systemd that the private address is up, so that Docker
+// may start. It also brings an older unit of this service up to date.
+func ServiceReady(name, subcommand string) {
+	if addr := os.Getenv("NOTIFY_SOCKET"); addr != "" {
+		if c, err := net.Dial("unixgram", addr); err == nil { //nolint:gosec // systemd passes the address of its own socket
+			_, _ = c.Write([]byte("READY=1"))
+			_ = c.Close()
+		}
+	}
+	if refreshUnit(name, subcommand) {
+		_ = exec.Command("systemctl", "daemon-reload").Run()
+	}
 }
