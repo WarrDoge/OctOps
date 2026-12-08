@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpg" alt="OctOps" width="200">
+</p>
+
 # OctOps
 
 OctOps lets you, or an AI agent, run stock `docker` commands on any of your Linux machines, wherever they are. The machines dial out to one relay over WireGuard, so you need no SSH and no open port on them.
