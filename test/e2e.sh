@@ -64,6 +64,9 @@ done
 
 # --- relay
 export OCT_RELAY_DIR=$T/relay
+# Docker sets this policy on a host where it runs. The relay must still pass
+# traffic from one machine to another.
+ip netns exec octr iptables -P FORWARD DROP
 ok "relay init" "relay created" ip netns exec octr "$OCT" relay init --addr $RELAY --no-service
 TOKEN=$("$OCT" relay token add e2e)
 ip netns exec octr "$OCT" relay >"$T/relay.log" 2>&1 &
@@ -111,6 +114,14 @@ ok ".env stays on this computer and reaches the container" "from-dotenv" "$OCT" 
 ok "compose down"          ""             "$OCT" vm1 "docker compose -p octe2e-c -f '$T/compose.yaml' down -t 1"
 ok "the second machine"    "."            "$OCT" vm2 'docker version --format "{{.Server.Version}}"'
 ok "plain docker --context" "."           docker --context vm2 version --format '{{.Server.Version}}'
+
+# --- the relay host as a machine
+ok "relay self"                       ""       "$OCT" relay self hub
+ok "ls shows the relay's own machine" "hub"    "$OCT" ls
+ok "docker on the relay's own machine" "."     "$OCT" hub 'docker version --format "{{.Server.Version}}"'
+no "an invite for the relay's own name" "relay's own machine" "$OCT" invite hub
+ok "relay rm turns it off"            ""       "$OCT" relay rm hub
+no "the relay's own machine is off again" ""   "$OCT" hub 'docker version'
 
 # --- oct behaviour
 "$OCT" vm1 'exit 7' >/dev/null 2>&1; rc=$?

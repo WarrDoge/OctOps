@@ -37,6 +37,7 @@ On the relay host, as root:
   oct relay token rm NAME    end that token's access at once
   oct relay token ls         list the token names
   oct relay rm MACHINE       forget a machine
+  oct relay self NAME        let this host run containers too, as machine NAME
 
 Add --no-service to join or relay init to skip systemd; then run
 "oct machine" or "oct relay" yourself.
@@ -125,6 +126,11 @@ func relayCommand(dir string, args []string) error {
 		return host.InstallService("oct-relay", "relay")
 	case args[0] == "rm" && len(args) == 2:
 		return relay.MachineRm(dir, args[1])
+	case args[0] == "self" && len(args) == 2:
+		if err := host.CheckDocker(); err != nil {
+			return err
+		}
+		return relay.Self(dir, args[1])
 	case args[0] == "token" && len(args) == 2 && args[1] == "ls":
 		names, err := relay.TokenList(dir)
 		for _, name := range names {

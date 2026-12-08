@@ -28,10 +28,11 @@ const inviteLifetime = time.Hour
 // without one talks to the small JSON API. The three functions reach the
 // WireGuard side; tests replace them.
 type Server struct {
-	Store Store
-	Dial  func(ip string) (net.Conn, error)
-	Seen  func() (map[string]time.Time, error)
-	Sync  func(*State) error
+	Store  Store
+	Docker string // this host's Docker socket, for the relay's own machine
+	Dial   func(ip string) (net.Conn, error)
+	Seen   func() (map[string]time.Time, error)
+	Sync   func(*State) error
 }
 
 // Run starts WireGuard and serves until an error.
@@ -57,6 +58,9 @@ func Run(dir string) error {
 	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644); err != nil { //nolint:gosec // a kernel setting, not a file
 		return err
 	}
+	if err := host.AllowForward(); err != nil {
+		log.Printf("machines may not reach each other through this host: %v", err)
+	}
 	if err := syncPeers(st); err != nil {
 		return err
 	}
@@ -76,7 +80,8 @@ func Run(dir string) error {
 	}
 	log.Printf("relay %s: TCP port %d, WireGuard UDP port %d, private address %s", st.Addr, st.Port, st.WGPort, address)
 	s := &Server{
-		Store: store,
+		Store:  store,
+		Docker: host.DockerSocket,
 		Dial: func(ip string) (net.Conn, error) {
 			return net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(proto.MachinePort)), 10*time.Second)
 		},
@@ -178,22 +183,35 @@ func (s *Server) relay(c net.Conn, cert *x509.Certificate) {
 		log.Printf("refused: token %q was removed (machine %q, from %s)", token, machine, c.RemoteAddr())
 		return
 	}
-	m := st.Machines[machine]
-	if m == nil {
-		log.Printf("refused: machine %q does not exist (token %q)", machine, token)
-		return
-	}
-	back, err := s.Dial(m.IP)
+	back, err := s.backend(st, machine)
 	if err != nil {
-		log.Printf("machine %q is not reachable (token %q): %v", machine, token, err)
+		log.Printf("refused: machine %q (token %q): %v", machine, token, err)
 		return
 	}
 	defer back.Close()
-	if _, err := fmt.Fprintln(back, m.Secret); err != nil {
-		return
-	}
 	log.Printf("connect: token %q to machine %q from %s", token, machine, c.RemoteAddr())
 	proto.Pipe(c, back)
+}
+
+// backend opens the Docker connection for a machine: this host's own socket
+// for the relay's own machine, and the client over WireGuard for any other.
+func (s *Server) backend(st *State, machine string) (net.Conn, error) {
+	if st.Self != "" && machine == st.Self {
+		return net.Dial("unix", s.Docker)
+	}
+	m := st.Machines[machine]
+	if m == nil {
+		return nil, errors.New("it does not exist")
+	}
+	back, err := s.Dial(m.IP)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := fmt.Fprintln(back, m.Secret); err != nil {
+		back.Close()
+		return nil, err
+	}
+	return back, nil
 }
 
 type httpError struct {
@@ -261,11 +279,20 @@ func (s *Server) certs(name, secret string, in proto.CertsRequest) (any, error) 
 	}
 	out := proto.CertsResponse{CA: st.CACert, Machines: []proto.Machine{}}
 	for machine, m := range st.Machines {
-		cert, err := signClient(st.CACert, st.CAKey, pub, name, st.Tokens[name].ID, machine)
+		out.Machines = append(out.Machines, proto.Machine{Name: machine, IP: m.IP, Seen: seen[m.PublicKey]})
+	}
+	if st.Self != "" {
+		relayIP, _, err := st.relayIP()
 		if err != nil {
 			return nil, err
 		}
-		out.Machines = append(out.Machines, proto.Machine{Name: machine, IP: m.IP, Seen: seen[m.PublicKey], Cert: cert})
+		out.Machines = append(out.Machines, proto.Machine{Name: st.Self, IP: relayIP.String(), Seen: time.Now()})
+	}
+	for i := range out.Machines {
+		m := &out.Machines[i]
+		if m.Cert, err = signClient(st.CACert, st.CAKey, pub, name, st.Tokens[name].ID, m.Name); err != nil {
+			return nil, err
+		}
 	}
 	slices.SortFunc(out.Machines, func(a, b proto.Machine) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
@@ -280,6 +307,9 @@ func (s *Server) invite(name, secret string, in proto.InviteRequest) (any, error
 	err := s.Store.Update(func(st *State) error {
 		if err := st.checkAccess(name, secret); err != nil {
 			return err
+		}
+		if in.Machine == st.Self {
+			return httpError{http.StatusConflict, fmt.Sprintf("%q is the relay's own machine", in.Machine)}
 		}
 		for machine, inv := range st.Invites {
 			if time.Now().After(inv.Expires) {

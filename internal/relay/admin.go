@@ -100,10 +100,31 @@ func TokenList(dir string) ([]string, error) {
 	return names, nil
 }
 
+// Self makes the relay host a machine too: it offers its own Docker under the
+// given name. Every access token is then root on the host that holds the CA
+// key and the token list, so a token holder can administer the relay.
+func Self(dir, name string) error {
+	if err := proto.ValidName(name); err != nil {
+		return err
+	}
+	return Store{dir}.Update(func(st *State) error {
+		if st.Machines[name] != nil {
+			return fmt.Errorf("a machine named %q already exists", name)
+		}
+		delete(st.Invites, name)
+		st.Self = name
+		return nil
+	})
+}
+
 // MachineRm forgets a machine. The running relay drops its WireGuard peer at
 // the next sync.
 func MachineRm(dir, name string) error {
 	return Store{dir}.Update(func(st *State) error {
+		if st.Self == name {
+			st.Self = ""
+			return nil
+		}
 		if st.Machines[name] == nil {
 			return fmt.Errorf("no machine named %q", name)
 		}

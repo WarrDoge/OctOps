@@ -23,7 +23,7 @@ import (
 // fakeDocker answers only after the client stopped sending. `docker run`
 // without a terminal behaves like that client, so this catches a relay that
 // drops the connection on a half-close.
-func fakeDocker(t *testing.T) string {
+func fakeDocker(t *testing.T, name string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "docker.sock")
 	ln, err := net.Listen("unix", path)
@@ -40,7 +40,7 @@ func fakeDocker(t *testing.T) string {
 			go func() {
 				defer c.Close()
 				in, _ := io.ReadAll(c)
-				_, _ = c.Write(append([]byte("got:"), in...))
+				_, _ = c.Write(append([]byte(name+":"), in...))
 			}()
 		}
 	}()
@@ -59,7 +59,7 @@ func listen(t *testing.T) net.Listener {
 
 // dockerCall does what a Docker client does: connect with the client
 // certificate, send, half-close, read the answer.
-func dockerCall(access proto.Token, cert tls.Certificate, msg string) (string, error) {
+func dockerCall(access proto.Token, cert tls.Certificate) (string, error) {
 	cfg := proto.TLSConfig(access)
 	cfg.Certificates = []tls.Certificate{cert}
 	c, err := tls.Dial("tcp", access.Relay, cfg)
@@ -68,7 +68,7 @@ func dockerCall(access proto.Token, cert tls.Certificate, msg string) (string, e
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := c.Write([]byte(msg)); err != nil {
+	if _, err := c.Write([]byte("hello")); err != nil {
 		return "", err
 	}
 	if err := c.CloseWrite(); err != nil {
@@ -87,10 +87,11 @@ func TestRelayEndToEnd(t *testing.T) {
 	}
 	synced := 0
 	srv := &Server{
-		Store: Store{dir},
-		Dial:  func(string) (net.Conn, error) { return net.Dial("tcp", machineLn.Addr().String()) },
-		Seen:  func() (map[string]time.Time, error) { return nil, nil },
-		Sync:  func(*State) error { synced++; return nil },
+		Store:  Store{dir},
+		Docker: fakeDocker(t, "hub"),
+		Dial:   func(string) (net.Conn, error) { return net.Dial("tcp", machineLn.Addr().String()) },
+		Seen:   func() (map[string]time.Time, error) { return nil, nil },
+		Sync:   func(*State) error { synced++; return nil },
 	}
 	go func() { _ = srv.Serve(relayLn) }()
 
@@ -124,7 +125,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	if err := proto.Call(join, "/v1/join", req, &joined); err == nil || !strings.Contains(err.Error(), "used") {
 		t.Fatalf("second use of a join token: %v", err)
 	}
-	go func() { _ = machine.Serve(machineLn, "127.0.0.1", joined.Secret, fakeDocker(t)) }()
+	go func() { _ = machine.Serve(machineLn, "127.0.0.1", joined.Secret, fakeDocker(t, "vm1")) }()
 
 	// The CLI gets one client certificate per machine.
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -141,8 +142,36 @@ func TestRelayEndToEnd(t *testing.T) {
 
 	// Docker traffic reaches the machine's socket, and the answer comes back
 	// after the client's half-close.
-	if out, err := dockerCall(access, cert, "hello"); err != nil || out != "got:hello" {
+	if out, err := dockerCall(access, cert); err != nil || out != "vm1:hello" {
 		t.Fatalf("relay: %q, %v", out, err)
+	}
+
+	// The relay's own Docker is reachable only between Self and MachineRm.
+	if err := Self(dir, "vm1"); err == nil {
+		t.Fatal("the relay took the name of a machine")
+	}
+	if err := Self(dir, "hub"); err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Call(access, "/v1/invite", proto.InviteRequest{Machine: "hub"}, &inv); err == nil {
+		t.Fatal("an invite for the relay's own name was accepted")
+	}
+	if err := proto.Call(access, "/v1/certs", proto.CertsRequest{PublicKey: pub}, &certs); err != nil {
+		t.Fatal(err)
+	}
+	if len(certs.Machines) != 2 || certs.Machines[0].Name != "hub" || certs.Machines[0].IP != "10.99.0.1" {
+		t.Fatalf("machines: %+v", certs.Machines)
+	}
+	block, _ = pem.Decode(certs.Machines[0].Cert)
+	hub := tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: key}
+	if out, err := dockerCall(access, hub); err != nil || out != "hub:hello" {
+		t.Fatalf("the relay's own Docker: %q, %v", out, err)
+	}
+	if err := MachineRm(dir, "hub"); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := dockerCall(access, hub); out != "" {
+		t.Fatalf("the relay's own Docker stayed open: %q", out)
 	}
 
 	// A token for the wrong relay CA does not connect.
@@ -166,7 +195,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	if _, err := TokenAdd(dir, "tester"); err != nil {
 		t.Fatal(err)
 	}
-	if out, _ := dockerCall(access, cert, "hello"); out != "" {
+	if out, _ := dockerCall(access, cert); out != "" {
 		t.Fatalf("a removed token still reached the machine: %q", out)
 	}
 }
