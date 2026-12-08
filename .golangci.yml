@@ -1,0 +1,40 @@
+version: "2"
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose     # unclosed HTTP response bodies
+    - copyloopvar
+    - errorlint     # error comparisons that break with wrapped errors
+    - gocritic
+    - gosec         # the relay is a public TLS server
+    - misspell
+    - nilerr
+    - nolintlint    # every nolint names its linter and gives a reason
+    - revive
+    - unconvert
+    - unparam
+    - usestdlibvars
+  settings:
+    gosec:
+      excludes:
+        - G104 # errcheck already reports unchecked errors
+        - G117 # tokens and keys are stored on purpose, in owner-only files
+        - G204 # running docker, ip and systemctl with arguments is this program's job
+        - G304 # every file path comes from the operator, not from the network
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    presets:
+      - std-error-handling # unchecked Close and print calls
+      - comments           # no doc comment is demanded on every exported name
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/WarrDoge/OctOps
