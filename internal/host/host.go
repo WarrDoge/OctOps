@@ -15,6 +15,17 @@ import (
 // Interface is the WireGuard interface on the relay and on every machine.
 const Interface = "oct0"
 
+// DockerSocket is where the Docker daemon listens on a machine.
+const DockerSocket = "/var/run/docker.sock"
+
+// CheckDocker fails when this host has no Docker daemon to offer.
+func CheckDocker() error {
+	if _, err := os.Stat(DockerSocket); err != nil {
+		return fmt.Errorf("no Docker socket at %s: install and start Docker first", DockerSocket)
+	}
+	return nil
+}
+
 func ip(args ...string) error {
 	out, err := exec.Command("ip", args...).CombinedOutput()
 	if err != nil {
@@ -47,6 +58,24 @@ func Configure(cfg wgtypes.Config) error {
 	}
 	defer c.Close()
 	return c.ConfigureDevice(Interface, cfg)
+}
+
+// AllowForward accepts traffic between machines in the firewall. Docker sets
+// the FORWARD policy to DROP, and without this rule a relay host that runs
+// Docker would stop passing traffic from one machine to another.
+func AllowForward() error {
+	if path, _ := exec.LookPath("iptables"); path == "" {
+		return nil // nothing set a policy through iptables
+	}
+	rule := []string{"FORWARD", "-i", Interface, "-o", Interface, "-j", "ACCEPT"}
+	if exec.Command("iptables", append([]string{"-w", "-C"}, rule...)...).Run() == nil {
+		return nil
+	}
+	out, err := exec.Command("iptables", append([]string{"-w", "-I"}, rule...)...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("iptables: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // Handshakes returns the time of the last handshake for each peer public key.

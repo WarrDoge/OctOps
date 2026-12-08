@@ -52,12 +52,10 @@ After you start, change, move or remove a workload, update this file. It is the 
 
 1. Create the VM with the cloud CLI, and tag every cloud resource you create (for example `octops=<project>`), so the cloud account lists what exists.
 2. Get a join token: `oct invite vm4`. It works once and expires after one hour.
-3. Run this as root on the VM, for example as its start script:
+3. Run this as root on the VM, for example as its start script. It installs Docker when it is missing, then `oct`, then joins:
 
 ```sh
-curl -fsSL https://get.docker.com | sh
-curl -fsSL -o /usr/local/bin/oct "https://github.com/WarrDoge/OctOps/releases/latest/download/oct-linux-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" && chmod +x /usr/local/bin/oct
-oct join TOKEN
+curl -fsSL https://raw.githubusercontent.com/WarrDoge/OctOps/main/install.sh | bash -s -- join TOKEN
 ```
 
 4. `oct ls` shows the machine once it has joined. The machine needs outbound UDP to the relay and Linux 5.6 or later.

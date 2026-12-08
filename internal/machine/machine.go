@@ -20,8 +20,6 @@ import (
 	"github.com/WarrDoge/OctOps/internal/proto"
 )
 
-const dockerSocket = "/var/run/docker.sock"
-
 // Config is what a machine keeps after it joined.
 type Config struct {
 	Name       string `json:"name"`
@@ -39,8 +37,8 @@ func Join(token, dir string, service bool) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(dockerSocket); err != nil {
-		return fmt.Errorf("no Docker socket at %s: install and start Docker first", dockerSocket)
+	if err := host.CheckDocker(); err != nil {
+		return err
 	}
 	key, err := wgtypes.GeneratePrivateKey()
 	if err != nil {
@@ -113,7 +111,7 @@ func Run(dir string) error {
 		return err
 	}
 	log.Printf("machine %s: private address %s, relay %s", cfg.Name, cfg.Address, cfg.Endpoint)
-	return Serve(ln, cfg.RelayIP, cfg.Secret, dockerSocket)
+	return Serve(ln, cfg.RelayIP, cfg.Secret, host.DockerSocket)
 }
 
 // followEndpoint resolves the relay's name again when the tunnel is silent.

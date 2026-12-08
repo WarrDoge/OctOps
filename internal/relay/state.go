@@ -34,6 +34,9 @@ type State struct {
 	Machines map[string]*Machine     `json:"machines"`
 	Tokens   map[string]*AccessToken `json:"tokens"`
 	Invites  map[string]*Invite      `json:"invites"` // by machine name
+	// Self is the machine name under which the relay offers its own Docker.
+	// Empty means the relay runs no containers.
+	Self string `json:"self,omitempty"`
 }
 
 type Machine struct {
