@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="OctOps" width="300">
+</p>
+
 <h1 align="center">OctOps</h1>
 
 <p align="center">
