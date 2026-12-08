@@ -11,10 +11,13 @@
 If you run containers on a few Linux machines, you usually end up SSHing into each box by hand or setting up an orchestrator you did not want. OctOps puts every machine behind one WireGuard relay and gives you a normal Docker context for each one.
 
 ```sh
-oct ls
-oct vm1 'docker compose up -d'
-oct vm2 'docker logs -f web'
+oct ls                          # your machines
+oct vm1                         # switch docker to vm1
+docker compose up -d            # plain docker now runs on vm1
+oct vm2 'docker logs -f web'    # or name the machine for one command
 ```
+
+`oct vm1` works like `kubectx`: it switches `docker` to that machine, and every plain `docker` command then runs there.
 
 Your machines dial out to the relay, so they can sit behind NAT or a firewall with no inbound ports and no SSH access. Your computer only needs the `docker` CLI, not a local Docker daemon. Files such as `.env` and `compose.yaml` stay on your computer, and Compose sends their values with the request.
 
@@ -60,10 +63,12 @@ Then use it:
 
 ```sh
 oct ls
-oct vm1 'docker run -d --name web -p 80:80 nginx:1.27'
+oct vm1                                        # switch docker to vm1
+docker run -d --name web -p 80:80 nginx:1.27   # runs on vm1
+docker context use default                     # switch back to your local Docker
 ```
 
-`oct vm1 '<command>'` runs the command on your computer with docker pointed at `vm1`. `oct vm1` without a command switches docker to that machine for all your shells, like `kubectx`. Plain `docker --context vm1 ps` works too.
+`oct vm1` switches docker to that machine for all your shells, like `kubectx`. `oct vm1 '<command>'` runs one command with docker pointed at `vm1` and leaves the switch alone. Use that form in scripts, and for agents that share your computer. Plain `docker --context vm1 ps` works too.
 
 ## For AI agents
 
