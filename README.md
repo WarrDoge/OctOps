@@ -1,1 +1,86 @@
-# claude-infra
+# OctOps
+
+OctOps lets you, or an AI agent, run stock `docker` commands on any of your Linux machines, wherever they are. The machines dial out to one relay over WireGuard, so you need no SSH and no open port on them.
+
+```sh
+oct vm1 'docker compose up -d'
+oct vm2 'docker logs -f web'
+```
+
+It is one program, `oct`, with three roles:
+
+- The relay runs on a host with a public address. It only passes bytes between your docker client and a machine.
+- The client runs on each machine and offers its Docker socket to the relay.
+- The CLI on your computer creates one Docker context per machine.
+
+The machines also share a private network through the relay. A service on an AWS VM can reach a database on a box in your office.
+
+## Install
+
+Download `oct` for your system from the [releases page](https://github.com/WarrDoge/OctOps/releases) and put it on your `PATH`. Or build it with `go build ./cmd/oct`.
+
+## Set up
+
+On the relay host, as root. Open TCP port 7443 and UDP port 51820 to the internet.
+
+```sh
+oct relay init --addr 203.0.113.7
+oct relay token add my-laptop        # prints an access token
+```
+
+On your computer, which needs the Docker client but no Docker daemon:
+
+```sh
+oct login <access token>
+oct invite vm1                       # prints a join token: one use, one hour
+```
+
+On the new machine, as root, with Docker installed:
+
+```sh
+oct join <join token>
+```
+
+Then use it:
+
+```sh
+oct ls
+oct vm1 'docker run -d --name web -p 80:80 nginx:1.27'
+```
+
+`oct vm1 '<command>'` runs the command on your computer with docker pointed at `vm1`. Files such as `.env` and `compose.yaml` stay on your computer, and Compose sends their values with the request. `oct vm1` without a command switches docker to that machine for all your shells, like `kubectx`. Plain `docker --context vm1 ps` works too.
+
+## For AI agents
+
+`oct skill` prints the instructions an agent needs. For Claude Code:
+
+```sh
+mkdir -p ~/.claude/skills/octops && oct skill > ~/.claude/skills/octops/SKILL.md
+```
+
+## What you should know
+
+- An access token is root on every machine, because the Docker socket is root. Give a token only to people and agents you trust with all of it. `oct relay token rm NAME` ends a token's access at once.
+- The relay is a single point of failure. While it is down, your containers keep running, but you cannot reach them with `oct`, and machines cannot reach each other. Back up `/var/lib/oct` on the relay host. Restore it on a host with the same address.
+- Traffic between machines passes through the relay. Use your cloud's own network for heavy traffic.
+- Machines need Linux 5.6 or later and outbound UDP. The relay host should not run Docker, whose firewall rules can block the traffic between machines.
+- OctOps keeps no record of what runs where. Agents note it in `~/.oct/state.md`, as the skill tells them to.
+
+OctOps has no scheduler, web UI, image registry, monitoring, secret store or per-token permissions. It will not get them in version 1.
+
+## Develop
+
+```sh
+go test ./...
+golangci-lint run
+go build -o oct ./cmd/oct && sudo test/e2e.sh ./oct
+docker run --rm -v "$PWD":/work:ro ghcr.io/viperproject/gobra:v26.09 -i /work/internal/rules/rules.go
+```
+
+The third command needs root and Docker. It builds a relay and two machines out of network namespaces on your computer, with real WireGuard between them, and runs about forty checks through them.
+
+The last line runs [Gobra](https://github.com/viperproject/gobra), a verifier for Go. It proves two rules in `internal/rules`: a machine name can hold only lowercase letters, digits and dashes, and a new machine never gets an address that is in use or reserved. The rest of the code is tested, not proven.
+
+## License
+
+Apache 2.0
