@@ -1,23 +1,34 @@
 <p align="center">
-  <img src="assets/logo.jpg" alt="OctOps" width="200">
+  <img src="assets/logo.png" alt="OctOps" width="180">
 </p>
 
-# OctOps
+<h1 align="center">OctOps</h1>
 
-OctOps lets you, or an AI agent, run stock `docker` commands on any of your Linux machines, wherever they are. The machines dial out to one relay over WireGuard, so you need no SSH and no open port on them.
+<p align="center">
+  Run stock <code>docker</code> on remote Linux machines over a WireGuard relay, with no SSH and no open ports.
+</p>
+
+If you run containers on a few Linux machines, you usually end up SSHing into each box by hand or setting up an orchestrator you did not want. OctOps puts every machine behind one WireGuard relay and gives you a normal Docker context for each one.
 
 ```sh
+oct ls
 oct vm1 'docker compose up -d'
 oct vm2 'docker logs -f web'
 ```
 
-It is one program, `oct`, with three roles:
+Your machines dial out to the relay, so they can sit behind NAT or a firewall with no inbound ports and no SSH access. Your computer only needs the `docker` CLI, not a local Docker daemon. Files such as `.env` and `compose.yaml` stay on your computer, and Compose sends their values with the request.
+
+Joined machines also share a private network through the relay. A service on an AWS VM can reach a database on a box in your office without opening either machine to the internet.
+
+You can use OctOps from your own terminal, or hand it to an AI agent to deploy and inspect containers across your machines.
+
+## How it works
+
+OctOps is one program, `oct`, with three roles:
 
 - The relay runs on a host with a public address. It only passes bytes between your docker client and a machine.
 - The client runs on each machine and offers its Docker socket to the relay.
 - The CLI on your computer creates one Docker context per machine.
-
-The machines also share a private network through the relay. A service on an AWS VM can reach a database on a box in your office.
 
 ## Install
 
@@ -52,7 +63,7 @@ oct ls
 oct vm1 'docker run -d --name web -p 80:80 nginx:1.27'
 ```
 
-`oct vm1 '<command>'` runs the command on your computer with docker pointed at `vm1`. Files such as `.env` and `compose.yaml` stay on your computer, and Compose sends their values with the request. `oct vm1` without a command switches docker to that machine for all your shells, like `kubectx`. Plain `docker --context vm1 ps` works too.
+`oct vm1 '<command>'` runs the command on your computer with docker pointed at `vm1`. `oct vm1` without a command switches docker to that machine for all your shells, like `kubectx`. Plain `docker --context vm1 ps` works too.
 
 ## For AI agents
 
