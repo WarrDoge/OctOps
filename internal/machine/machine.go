@@ -88,14 +88,18 @@ func Run(dir string) error {
 	if err != nil {
 		return err
 	}
+	// The address comes first and needs no network. Docker may start
+	// containers that publish ports on it before the relay's name resolves.
+	if err := host.WireGuardUp(cfg.Address, wgtypes.Config{PrivateKey: &key}); err != nil {
+		return err
+	}
 	endpoint, err := net.ResolveUDPAddr("udp", cfg.Endpoint)
 	if err != nil {
 		return err
 	}
 	// Machines sit behind NAT, so they keep the path to the relay open.
 	keepalive := 25 * time.Second
-	err = host.WireGuardUp(cfg.Address, wgtypes.Config{
-		PrivateKey:   &key,
+	err = host.Configure(wgtypes.Config{
 		ReplacePeers: true,
 		Peers: []wgtypes.PeerConfig{{
 			PublicKey: relayKey, Endpoint: endpoint, PersistentKeepaliveInterval: &keepalive,
@@ -111,6 +115,7 @@ func Run(dir string) error {
 		return err
 	}
 	log.Printf("machine %s: private address %s, relay %s", cfg.Name, cfg.Address, cfg.Endpoint)
+	host.ServiceReady("oct", "machine")
 	return Serve(ln, cfg.RelayIP, cfg.Secret, host.DockerSocket)
 }
 
