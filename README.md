@@ -85,7 +85,7 @@ mkdir -p ~/.claude/skills/octops && oct skill > ~/.claude/skills/octops/SKILL.md
 - The relay is a single point of failure. While it is down, your containers keep running, but you cannot reach them with `oct`, and machines cannot reach each other. Back up `/var/lib/oct` on the relay host. Restore it on a host with the same address.
 - Traffic between machines passes through the relay. Use your cloud's own network for heavy traffic.
 - Machines need Linux 5.6 or later and outbound UDP.
-- OctOps keeps no record of what runs where. Agents note it in `~/.oct/state.md`, as the skill tells them to.
+- OctOps keeps no record of what runs where. Agents note it in `~/.oct/state.md`, as the skill tells them to. To share these notes between computers, make `~/.oct` a git repository with a remote, and agents commit and push each change. The folder also holds your token and key, so start the repository with a `.gitignore` that keeps everything else out: `cd ~/.oct && git init && printf '*\n!.gitignore\n!state.md\n' > .gitignore`.
 
 OctOps has no scheduler, web UI, image registry, monitoring, secret store or per-token permissions. It will not get them in version 1.
 
