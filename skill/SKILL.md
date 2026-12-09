@@ -48,6 +48,25 @@ After you start, change, move or remove a workload, update this file. It is the 
 - Read the file again just before you write, and change only your own entries.
 - The file is a note. When it and `docker ps` disagree, Docker is right: correct the file.
 
+### When `~/.oct` is a git repository
+
+If `~/.oct` holds a `.git`, the file is shared with other computers through it. Commit and push each change:
+
+1. Before you edit, get the newest file: `git -C ~/.oct pull --rebase --autostash`.
+2. After you edit, commit `state.md` alone and push:
+
+   ```sh
+   git -C ~/.oct add state.md
+   git -C ~/.oct commit -m "vm3: add shop-db" -- state.md
+   git -C ~/.oct ls-files
+   git -C ~/.oct push
+   ```
+
+3. The same folder holds `token` and `key.pem`, and they give root on every machine. If `ls-files` lists either of them, push nothing and tell the user.
+4. When the push is refused because another computer pushed first, pull as in step 1. On a conflict in `state.md`, keep the entries of both sides, run `git -C ~/.oct add state.md` and `git -C ~/.oct rebase --continue`, and push again.
+
+A repository with no remote gets the commit only.
+
 ## Add a machine
 
 1. Create the VM with the cloud CLI, and tag every cloud resource you create (for example `octops=<project>`), so the cloud account lists what exists.
