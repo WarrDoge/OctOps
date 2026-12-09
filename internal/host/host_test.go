@@ -2,6 +2,7 @@ package host
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -44,5 +45,20 @@ func TestRefreshUnit(t *testing.T) {
 	}
 	if refreshUnit("missing", "relay") {
 		t.Fatal("a unit was created where none was installed")
+	}
+}
+
+func TestStaleAddresses(t *testing.T) {
+	out := "5: oct0    inet 10.99.0.2/24 scope global oct0\\       valid_lft forever preferred_lft forever\n" +
+		"5: oct0    inet 10.99.0.3/24 scope global secondary oct0\\       valid_lft forever preferred_lft forever\n"
+	if got := staleAddresses(out, "10.99.0.3/24"); !slices.Equal(got, []string{"10.99.0.2/24"}) {
+		t.Fatalf("staleAddresses: got %v, want [10.99.0.2/24]", got)
+	}
+	only := "5: oct0    inet 10.99.0.3/24 scope global oct0\\       valid_lft forever preferred_lft forever\n"
+	if got := staleAddresses(only, "10.99.0.3/24"); len(got) != 0 {
+		t.Fatalf("staleAddresses when unchanged: got %v, want empty", got)
+	}
+	if got := staleAddresses("", "10.99.0.3/24"); len(got) != 0 {
+		t.Fatalf("staleAddresses on empty output: got %v, want empty", got)
 	}
 }

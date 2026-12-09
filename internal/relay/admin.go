@@ -79,10 +79,16 @@ func TokenAdd(dir, name string) (string, error) {
 
 func TokenRm(dir, name string) error {
 	return Store{dir}.Update(func(st *State) error {
-		if st.Tokens[name] == nil {
+		t := st.Tokens[name]
+		if t == nil {
 			return fmt.Errorf("no token named %q", name)
 		}
 		delete(st.Tokens, name)
+		for machine, inv := range st.Invites {
+			if inv.TokenID == t.ID {
+				delete(st.Invites, machine)
+			}
+		}
 		return nil
 	})
 }
@@ -117,8 +123,8 @@ func Self(dir, name string) error {
 	})
 }
 
-// MachineRm forgets a machine. The running relay drops its WireGuard peer at
-// the next sync.
+// MachineRm forgets a machine. The running relay drops its WireGuard peer and
+// any open connections.
 func MachineRm(dir, name string) error {
 	return Store{dir}.Update(func(st *State) error {
 		if st.Self == name {

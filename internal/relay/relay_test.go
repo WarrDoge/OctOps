@@ -7,10 +7,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -209,5 +212,204 @@ func TestFreeIP(t *testing.T) {
 	st.Machines["a"] = &Machine{IP: ip}
 	if ip, err := st.freeIP(); err == nil {
 		t.Fatalf("a /30 has one machine address, got a second: %q", ip)
+	}
+}
+
+// fakeEchoDocker keeps a connection open and echoes each chunk back, like an
+// HTTP/1.1 keep-alive connection to the Docker daemon.
+func fakeEchoDocker(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "echo.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	return path
+}
+
+func dialRelayed(t *testing.T, access proto.Token, cert tls.Certificate) *tls.Conn {
+	t.Helper()
+	cfg := proto.TLSConfig(access)
+	cfg.Certificates = []tls.Certificate{cert}
+	c, err := tls.Dial("tcp", access.Relay, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func assertEcho(t *testing.T, c net.Conn, msg string) {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Write([]byte(msg)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(c, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != msg {
+		t.Fatalf("echo: got %q, want %q", buf, msg)
+	}
+}
+
+func assertClosed(t *testing.T, c net.Conn) {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	if n, err := c.Read(buf); err == nil {
+		t.Fatalf("expected closed connection, read %d byte(s)", n)
+	}
+}
+
+func TestRevocationClosesOpenConnectionsAndInvites(t *testing.T) {
+	dir := t.TempDir()
+	relayLn, machineLn := listen(t), listen(t)
+	port := relayLn.Addr().(*net.TCPAddr).Port
+	if err := Init(dir, "127.0.0.1", "10.99.0.0/24", port, 51820); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{
+		Store:         Store{dir},
+		Docker:        fakeEchoDocker(t),
+		Dial:          func(string) (net.Conn, error) { return net.Dial("tcp", machineLn.Addr().String()) },
+		Seen:          func() (map[string]time.Time, error) { return nil, nil },
+		Sync:          func(*State) error { return nil },
+		pruneInterval: 20 * time.Millisecond,
+	}
+	go func() { _ = srv.Serve(relayLn) }()
+
+	text, err := TokenAdd(dir, "tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, err := proto.ParseToken(text, proto.KindAccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Join vm1 and also expose the relay's own Docker as hub.
+	var inv proto.InviteResponse
+	if err := proto.Call(access, "/v1/invite", proto.InviteRequest{Machine: "vm1"}, &inv); err != nil {
+		t.Fatal(err)
+	}
+	joinTok, err := proto.ParseToken(inv.Token, proto.KindJoin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wgKey, _ := wgtypes.GeneratePrivateKey()
+	var joined proto.JoinResponse
+	if err := proto.Call(joinTok, "/v1/join", proto.JoinRequest{PublicKey: wgKey.PublicKey().String()}, &joined); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = machine.Serve(machineLn, "127.0.0.1", joined.Secret, fakeEchoDocker(t)) }()
+	if err := Self(dir, "hub"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a second invite that will stay unused until the access token is removed.
+	var pendingInv proto.InviteResponse
+	if err := proto.Call(access, "/v1/invite", proto.InviteRequest{Machine: "vm2"}, &pendingInv); err != nil {
+		t.Fatal(err)
+	}
+	pendingJoin, err := proto.ParseToken(pendingInv.Token, proto.KindJoin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pub, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	var certs proto.CertsResponse
+	if err := proto.Call(access, "/v1/certs", proto.CertsRequest{PublicKey: pub}, &certs); err != nil {
+		t.Fatal(err)
+	}
+	certByName := map[string]tls.Certificate{}
+	for _, m := range certs.Machines {
+		block, _ := pem.Decode(m.Cert)
+		certByName[m.Name] = tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: key}
+	}
+
+	hubConn := dialRelayed(t, access, certByName["hub"])
+	vm1Conn := dialRelayed(t, access, certByName["vm1"])
+	assertEcho(t, hubConn, "ping-hub")
+	assertEcho(t, vm1Conn, "ping-vm1")
+
+	// Turning off the relay's own machine cuts its open connection, leaving vm1 up.
+	if err := MachineRm(dir, "hub"); err != nil {
+		t.Fatal(err)
+	}
+	assertClosed(t, hubConn)
+	assertEcho(t, vm1Conn, "still-open")
+
+	// Removing the access token cuts open connections and invalidates its pending invite.
+	if err := TokenRm(dir, "tester"); err != nil {
+		t.Fatal(err)
+	}
+	assertClosed(t, vm1Conn)
+	wgKey2, _ := wgtypes.GeneratePrivateKey()
+	if err := proto.Call(pendingJoin, "/v1/join", proto.JoinRequest{PublicKey: wgKey2.PublicKey().String()}, &joined); err == nil {
+		t.Fatal("invite created by a removed token was still accepted")
+	}
+}
+
+type flakyListener struct {
+	net.Listener
+	failed atomic.Bool
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.failed.CompareAndSwap(false, true) {
+		return nil, syscall.EMFILE
+	}
+	return l.Listener.Accept()
+}
+
+func TestServeRetriesTemporaryAcceptError(t *testing.T) {
+	dir := t.TempDir()
+	rawLn := listen(t)
+	ln := &flakyListener{Listener: rawLn}
+	port := rawLn.Addr().(*net.TCPAddr).Port
+	if err := Init(dir, "127.0.0.1", "10.99.0.0/24", port, 51820); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{
+		Store: Store{dir},
+		Seen:  func() (map[string]time.Time, error) { return nil, nil },
+		Sync:  func(*State) error { return nil },
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+
+	text, err := TokenAdd(dir, "tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, err := proto.ParseToken(text, proto.KindAccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pub, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	var certs proto.CertsResponse
+	if err := proto.Call(access, "/v1/certs", proto.CertsRequest{PublicKey: pub}, &certs); err != nil {
+		t.Fatalf("API call after transient accept error: %v", err)
+	}
+	_ = rawLn.Close()
+	if err := <-serveErr; !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve returned %v, want net.ErrClosed", err)
 	}
 }

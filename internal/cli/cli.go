@@ -199,7 +199,7 @@ func Run(machine string, command []string) (int, error) {
 	cmd := exec.Command("docker", "context", "use", machine)
 	if len(command) > 0 {
 		cmd = exec.Command("sh", "-c", strings.Join(command, " "))
-		cmd.Env = append(os.Environ(), "DOCKER_CONTEXT="+machine)
+		cmd.Env = envWithContext(os.Environ(), machine)
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	err := cmd.Run()
@@ -211,4 +211,18 @@ func Run(machine string, command []string) (int, error) {
 		return 1, err
 	}
 	return 0, nil
+}
+
+// envWithContext sets DOCKER_CONTEXT for the child command and strips
+// DOCKER_HOST, which Docker checks first and would otherwise override the
+// selected machine without warning.
+func envWithContext(environ []string, machine string) []string {
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, "DOCKER_HOST=") || strings.HasPrefix(kv, "DOCKER_CONTEXT=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "DOCKER_CONTEXT="+machine)
 }

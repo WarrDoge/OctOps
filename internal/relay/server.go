@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -28,11 +30,136 @@ const inviteLifetime = time.Hour
 // without one talks to the small JSON API. The three functions reach the
 // WireGuard side; tests replace them.
 type Server struct {
-	Store  Store
-	Docker string // this host's Docker socket, for the relay's own machine
-	Dial   func(ip string) (net.Conn, error)
-	Seen   func() (map[string]time.Time, error)
-	Sync   func(*State) error
+	Store         Store
+	Docker        string // this host's Docker socket, for the relay's own machine
+	Dial          func(ip string) (net.Conn, error)
+	Seen          func() (map[string]time.Time, error)
+	Sync          func(*State) error
+	pruneInterval time.Duration // tests shorten this; zero defaults to one second
+
+	mu     sync.Mutex
+	closed bool
+	active map[*activeConn]struct{}
+}
+
+type activeConn struct {
+	token   string
+	tokenID string
+	machine string
+	secret  string // empty for the relay's own machine
+	isSelf  bool
+	client  net.Conn
+	back    net.Conn
+}
+
+func (ac *activeConn) allowed(st *State) bool {
+	if t := st.Tokens[ac.token]; t == nil || t.ID != ac.tokenID {
+		return false
+	}
+	if ac.isSelf {
+		return st.Self == ac.machine
+	}
+	m := st.Machines[ac.machine]
+	return m != nil && m.Secret == ac.secret
+}
+
+func (s *Server) track(ac *activeConn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.active == nil {
+		s.active = map[*activeConn]struct{}{}
+	}
+	s.active[ac] = struct{}{}
+	return true
+}
+
+func (s *Server) untrack(ac *activeConn) {
+	s.mu.Lock()
+	delete(s.active, ac)
+	s.mu.Unlock()
+}
+
+func (s *Server) hasActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.active) > 0
+}
+
+func (s *Server) prune(st *State) {
+	var drop []*activeConn
+	s.mu.Lock()
+	for ac := range s.active {
+		if !ac.allowed(st) {
+			delete(s.active, ac)
+			drop = append(drop, ac)
+		}
+	}
+	s.mu.Unlock()
+	for _, ac := range drop {
+		log.Printf("disconnect: token %q from machine %q", ac.token, ac.machine)
+		_ = ac.client.Close()
+		_ = ac.back.Close()
+	}
+}
+
+func (s *Server) closeActive() {
+	var drop []*activeConn
+	s.mu.Lock()
+	s.closed = true
+	for ac := range s.active {
+		delete(s.active, ac)
+		drop = append(drop, ac)
+	}
+	s.mu.Unlock()
+	for _, ac := range drop {
+		_ = ac.client.Close()
+		_ = ac.back.Close()
+	}
+}
+
+func (s *Server) watchActive(done <-chan struct{}) {
+	interval := s.pruneInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+			if !s.hasActive() {
+				continue
+			}
+			st, err := s.Store.Load()
+			if err != nil {
+				log.Print(err)
+				continue
+			}
+			s.prune(st)
+		}
+	}
+}
+
+func isTemporaryAcceptError(err error) bool {
+	if errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EINTR) ||
+		errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.ENOMEM)
 }
 
 // Run starts WireGuard and serves until an error.
@@ -142,14 +269,37 @@ func (s *Server) Serve(ln net.Listener) error {
 		NextProtos: []string{"http/1.1"},
 	}
 	api := &chanListener{conns: make(chan net.Conn), done: make(chan struct{}), addr: ln.Addr()}
-	srv := &http.Server{Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() { _ = srv.Serve(api) }()
 	defer srv.Close()
+	done := make(chan struct{})
+	defer func() {
+		close(done)
+		s.closeActive()
+	}()
+	go s.watchActive(done)
+	var tempDelay time.Duration
 	for {
 		raw, err := ln.Accept()
 		if err != nil {
+			if isTemporaryAcceptError(err) {
+				if tempDelay == 0 {
+					tempDelay = 5 * time.Millisecond
+				} else {
+					tempDelay = min(tempDelay*2, time.Second)
+				}
+				log.Printf("accept error: %v; retrying in %v", err, tempDelay)
+				time.Sleep(tempDelay)
+				continue
+			}
 			return err
 		}
+		tempDelay = 0
 		go func() {
 			c := tls.Server(raw, cfg)
 			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
@@ -184,35 +334,45 @@ func (s *Server) relay(c net.Conn, cert *x509.Certificate) {
 		log.Printf("refused: token %q was removed (machine %q, from %s)", token, machine, c.RemoteAddr())
 		return
 	}
-	back, err := s.backend(st, machine)
+	back, isSelf, secret, err := s.backend(st, machine)
 	if err != nil {
 		log.Printf("refused: machine %q (token %q): %v", machine, token, err)
 		return
 	}
 	defer back.Close()
+	ac := &activeConn{
+		token: token, tokenID: cert.Subject.SerialNumber,
+		machine: machine, secret: secret, isSelf: isSelf,
+		client: c, back: back,
+	}
+	if !s.track(ac) {
+		return
+	}
+	defer s.untrack(ac)
 	log.Printf("connect: token %q to machine %q from %s", token, machine, c.RemoteAddr())
 	proto.Pipe(c, back)
 }
 
 // backend opens the Docker connection for a machine: this host's own socket
 // for the relay's own machine, and the client over WireGuard for any other.
-func (s *Server) backend(st *State, machine string) (net.Conn, error) {
+func (s *Server) backend(st *State, machine string) (conn net.Conn, isSelf bool, secret string, err error) {
 	if st.Self != "" && machine == st.Self {
-		return net.Dial("unix", s.Docker)
+		c, err := net.Dial("unix", s.Docker)
+		return c, true, "", err
 	}
 	m := st.Machines[machine]
 	if m == nil {
-		return nil, errors.New("it does not exist")
+		return nil, false, "", errors.New("it does not exist")
 	}
 	back, err := s.Dial(m.IP)
 	if err != nil {
-		return nil, err
+		return nil, false, "", err
 	}
 	if _, err := fmt.Fprintln(back, m.Secret); err != nil {
 		back.Close()
-		return nil, err
+		return nil, false, "", err
 	}
-	return back, nil
+	return back, false, m.Secret, nil
 }
 
 type httpError struct {
@@ -318,7 +478,11 @@ func (s *Server) invite(name, secret string, in proto.InviteRequest) (any, error
 			}
 		}
 		joinSecret := randomHex(24)
-		st.Invites[in.Machine] = &Invite{Hash: hash(joinSecret), Expires: time.Now().Add(inviteLifetime)}
+		st.Invites[in.Machine] = &Invite{
+			Hash:    hash(joinSecret),
+			TokenID: st.Tokens[name].ID,
+			Expires: time.Now().Add(inviteLifetime),
+		}
 		out.Token = st.token(proto.KindJoin, in.Machine, joinSecret)
 		return nil
 	})
@@ -335,7 +499,7 @@ func (s *Server) join(name, secret string, in proto.JoinRequest) (any, error) {
 	var after *State
 	err := s.Store.Update(func(st *State) error {
 		inv := st.Invites[name]
-		if inv == nil || time.Now().After(inv.Expires) || !sameHash(secret, inv.Hash) {
+		if inv == nil || time.Now().After(inv.Expires) || !sameHash(secret, inv.Hash) || (inv.TokenID != "" && !st.hasTokenID(inv.TokenID)) {
 			return httpError{http.StatusUnauthorized, "this join token is unknown, used or expired: run `oct invite " + name + "` again"}
 		}
 		delete(st.Invites, name)
@@ -369,6 +533,7 @@ func (s *Server) join(name, secret string, in proto.JoinRequest) (any, error) {
 		return nil, err
 	}
 	log.Printf("joined: machine %q at %s", name, out.Address)
+	s.prune(after)
 	return out, s.Sync(after)
 }
 

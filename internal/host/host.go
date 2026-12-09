@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -28,12 +29,43 @@ func CheckDocker() error {
 	return nil
 }
 
-func ip(args ...string) error {
+func ipOutput(args ...string) (string, error) {
 	out, err := exec.Command("ip", args...).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
-	return nil
+	return string(out), nil
+}
+
+func ip(args ...string) error {
+	_, err := ipOutput(args...)
+	return err
+}
+
+// staleAddresses returns the IPv4 addresses on an interface (from `ip -o -4
+// address show`) other than want.
+func staleAddresses(output, want string) []string {
+	wantPrefix, wantErr := netip.ParsePrefix(want)
+	var stale []string
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := strings.Fields(line)
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] != "inet" {
+				continue
+			}
+			addr := fields[i+1]
+			if wantErr == nil {
+				if have, err := netip.ParsePrefix(addr); err == nil && have == wantPrefix {
+					break
+				}
+			} else if addr == want {
+				break
+			}
+			stale = append(stale, addr)
+			break
+		}
+	}
+	return stale
 }
 
 // WireGuardUp creates the interface when it is missing, gives it the address
@@ -46,6 +78,15 @@ func WireGuardUp(address string, cfg wgtypes.Config) error {
 	}
 	if err := Configure(cfg); err != nil {
 		return err
+	}
+	out, err := ipOutput("-o", "-4", "address", "show", "dev", Interface)
+	if err != nil {
+		return err
+	}
+	for _, old := range staleAddresses(out, address) {
+		if err := ip("address", "del", old, "dev", Interface); err != nil {
+			return err
+		}
 	}
 	if err := ip("address", "replace", address, "dev", Interface); err != nil {
 		return err

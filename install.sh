@@ -29,7 +29,9 @@ install_docker() {
   else
     curl -fsSL https://get.docker.com | $sudo sh
   fi
-  $sudo systemctl enable --now docker
+  if [ "${1-}" = daemon ]; then
+    $sudo systemctl enable --now docker
+  fi
 }
 
 # The whole script is one function, so a download that stops halfway runs nothing.
@@ -54,7 +56,8 @@ main() {
       ;;
   esac
   case "${1-} ${2-}" in
-    login\ * | join\ * | "relay self") install_docker ;;
+    login\ *) install_docker client ;;
+    join\ * | "relay self") install_docker daemon ;;
   esac
 
   tmp=$(mktemp -d)

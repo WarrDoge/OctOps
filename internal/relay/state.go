@@ -55,6 +55,7 @@ type AccessToken struct {
 
 type Invite struct {
 	Hash    string    `json:"hash"`
+	TokenID string    `json:"token_id,omitempty"`
 	Expires time.Time `json:"expires"`
 }
 
@@ -83,10 +84,37 @@ func (s Store) save(st *State) error {
 		return err
 	}
 	tmp := s.file() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.file())
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, s.file()); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	dir, err := os.Open(s.Dir)
+	if err != nil {
+		return err
+	}
+	if err := dir.Sync(); err != nil {
+		_ = dir.Close()
+		return err
+	}
+	return dir.Close()
 }
 
 func (s Store) Update(change func(*State) error) error {
@@ -121,6 +149,15 @@ func hash(secret string) string {
 
 func sameHash(secret, want string) bool {
 	return subtle.ConstantTimeCompare([]byte(hash(secret)), []byte(want)) == 1
+}
+
+func (st *State) hasTokenID(id string) bool {
+	for _, t := range st.Tokens {
+		if t.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // relayIP is the first address of the subnet.
